@@ -1,0 +1,46 @@
+{
+  "timeZone": "UTC",
+  "dependencies": {
+    "enabledAdvancedServices": [
+      {
+        "userSymbol": "Gmail",
+        "version": "v1",
+        "serviceId": "gmail"
+      }
+    ]
+  },
+  "exceptionLogging": "STACKDRIVER",
+  "runtimeVersion": "V8",
+  "oauthScopes": [
+    "https://www.googleapis.com/auth/gmail.addons.execute",
+    "https://www.googleapis.com/auth/gmail.addons.current.message.readonly",
+    "https://www.googleapis.com/auth/gmail.readonly"
+  ],
+  "urlFetchWhitelist": [
+    "https://dns.google/",
+    "https://safebrowsing.googleapis.com/",
+    "https://www.virustotal.com/",
+    "https://rdap.org/",
+    "https://rdap.verisign.com/",
+    "https://rdap.publicinterestregistry.org/",
+    "https://rdap.nic.google/"
+  ],
+  "addOns": {
+    "common": {
+      "name": "Email Scorer",
+      "logoUrl": "https://www.gstatic.com/images/icons/material/system/2x/security_googblue_48dp.png",
+      "layoutProperties": {
+        "primaryColor": "#4285F4",
+        "secondaryColor": "#1967D2"
+      }
+    },
+    "gmail": {
+      "contextualTriggers": [
+        {
+          "unconditional": {},
+          "onTriggerFunction": "onGmailMessageOpen"
+        }
+      ]
+    }
+  }
+}

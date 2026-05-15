@@ -1,0 +1,6 @@
+node_modules/
+addon-dist/
+Code.js
+.clasp.json
+.DS_Store
+.cursor/

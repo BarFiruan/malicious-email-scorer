@@ -1,0 +1,14 @@
+# Never push dependencies or tooling (was causing 10k+ files + "hanging" push)
+node_modules/
+**/node_modules/
+
+# Codelab lives beside this project; do not upload it with the add-on
+clasp_codelab/
+
+.git/
+src/
+*.md
+package-lock.json
+package.json
+tsconfig.json
+.clasp.json.example

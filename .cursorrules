@@ -1,0 +1,471 @@
+# Cursor Rules — Malicious Email Scorer
+# ──────────────────────────────────────
+# This file is loaded automatically by Cursor on every session.
+# It tells you how to write comments for this codebase: where to put them,
+# what to say, and what to leave out.
+
+
+## PROJECT OVERVIEW (read this first)
+
+This is a Google Apps Script Gmail add-on written in TypeScript.
+It opens alongside an email and scores it for phishing and malware signals
+using hand-coded heuristics — no ML. Optional enrichment (DNS, Safe Browsing,
+VirusTotal, RDAP) when deployer keys and UrlFetch quota allow.
+Everything runs inside the user's Google account.
+
+The scoring is additive: each matched rule adds a point weight to a running
+total. A final score >= 60 → "High risk", >= 30 → "Suspicious", below 30 → "Safe".
+
+
+## ARCHITECTURE — DATA FLOW
+
+Every time the user opens an email, the pipeline runs in this exact order:
+
+  1. Gmail fires the trigger
+       src/Code.ts → onGmailMessageOpen(e)
+
+  2. Fetch authentication headers (two methods, first one that works wins)
+       src/gmailMetadata.ts → fetchAuthenticationHeaderBlock()   ← Gmail API (preferred)
+       src/gmailMetadata.ts → fetchAuthFromRawMessage()          ← RFC 822 fallback
+
+  3. Build a plain snapshot (no Gmail API types beyond this point)
+       src/gmailSnapshot.ts → gmailMessageToSnapshot()
+
+  4. Parse the snapshot into a scorable EmailInput
+       src/core/extraction/buildEmailInput.ts → buildEmailInput()
+         ├─ parseMailbox()           parses "Display Name" <addr@host>
+         ├─ extractAnchorsFromHtml() pulls http(s) links out of the HTML body
+         └─ (attachments copied as-is)
+
+  5. Score the EmailInput
+       src/core/scoring/scoreEmail.ts → scoreEmail()
+         ├─ scoreAuthenticationHeaderFailures()   checks SPF / DKIM / DMARC
+         ├─ scoreReplyToDomainMismatch()           from ≠ reply-to domain
+         ├─ scoreDisplayBrandOnFreemail()          "PayPal" sent from gmail.com
+         ├─ scoreUrgencyAndCredentialPhrases()     "act now", "verify your account"
+         ├─ scoreAttachments()                     .exe, double extensions, macros
+         └─ scoreUrl() called per anchor           IP hosts, punycode, TLD abuse…
+
+  6. Render a Card and return it to Gmail
+       src/Code.ts — builds verdict, addresses, auth block, suspected links
+
+
+## FILE MAP — WHAT EACH FILE IS FOR
+
+  src/Code.ts
+    The only file that touches Google Apps Script APIs (CardService, GmailApp).
+    Entry point: onGmailMessageOpen(e). Builds the UI card shown to the user.
+    Nothing in src/core/ should import from here.
+
+  src/gmailSnapshot.ts
+    Thin adapter: maps a GmailMessage object to a plain GmailMessageSnapshot.
+    Purpose: isolate the core scoring logic from Apps Script types so it can
+    be unit-tested without a Google runtime.
+
+  src/gmailMetadata.ts
+    Fetches SPF/DKIM/DMARC headers. Tries Gmail API first, falls back to
+    getRawContent() (RFC 822 parsing). Both return {block, hint} — block is
+    the raw header text used for scoring, hint is shown in the UI when
+    headers are missing.
+
+  src/core/types.ts
+    Central data contracts. No logic — just interfaces.
+    GmailMessageSnapshot → EmailInput → RiskResult is the main chain.
+
+  src/core/config/emailScoringConfig.ts
+    All tunable constants for email-level rules: risk thresholds, rule weights,
+    freemail domain list, brand markers, urgency phrases, credential phrases,
+    dangerous attachment extensions.
+
+  src/core/config/scoringConfig.ts
+    All tunable constants for URL-level rules: suspicious TLDs, subdomain
+    depth threshold, rule weights.
+
+  src/core/extraction/buildEmailInput.ts
+    Orchestrates step 4: takes a GmailMessageSnapshot and assembles an EmailInput.
+
+  src/core/extraction/parseMailbox.ts
+    Parses RFC 5322 mailbox strings into structured {address, displayName, domain}.
+    Handles both angle-bracket format and bare email addresses.
+
+  src/core/extraction/extractAnchorsFromHtml.ts
+    Walks the HTML DOM and collects every <a href="https?://..."> anchor.
+    Skips mailto:, javascript:, cid:, and fragments. Dedupes by href.
+
+  src/core/extraction/extractAuthFromRfc822.ts
+    RFC 2822 header parser for the getRawContent() fallback path.
+    Handles folded header lines (continuation lines starting with whitespace).
+
+  src/core/extraction/collectGmailPayloadHeaders.ts
+    Recursively walks the MIME tree returned by the Gmail API and flattens
+    all header objects into a single array (pre-order traversal).
+
+  src/core/extraction/pickAuthHeaders.ts
+    Filters the flattened header array for Authentication-Results,
+    ARC-Authentication-Results, and Received-SPF lines, then joins them.
+
+  src/core/scoring/scoreEmail.ts
+    Top-level scorer. Calls all email-level and URL-level scorers, sums
+    weights, and maps the total to a RiskLevel.
+
+  src/core/scoring/scoreEmailSignals.ts
+    Four pure functions, one per email-level heuristic. Each returns a list
+    of ScoreReason objects (code + message + weight).
+
+  src/core/scoring/scoreUrl.ts
+    Pure function: takes (href, visibleText) → UrlScoreResult. Runs 7
+    URL-level checks. Does NOT make network requests.
+
+  src/core/scoring/scoreAttachments.ts
+    Checks filename extension chains and MIME types for dangerous patterns.
+
+  src/core/scoring/unwrapRedirect.ts
+    Statically unwraps known redirect wrappers (Google /url?q=, Facebook
+    l.php?u=, Outlook SafeLinks) without following any network requests.
+    Loops up to MAX_HOPS times to handle chained redirects.
+
+  src/core/scoring/parseHttpUrlLenient.ts
+    Normalises dirty URLs that come out of HTML (smart quotes, BOM, HTML
+    entities, missing scheme) and parses them into {protocol, hostname,
+    username, password}. Falls back from native URL() to a regex parser.
+
+
+## SCORING RULES REFERENCE
+
+Each rule has a code, a weight, and a trigger. Weights are in emailScoringConfig.ts
+and scoringConfig.ts. This table is the authoritative guide for what to explain
+when commenting scoring code.
+
+  EMAIL-LEVEL RULES
+  AUTH_SPF_FAIL              +45   Authentication-Results header shows spf=fail or spf=softfail
+  AUTH_DKIM_FAIL             +45   Authentication-Results shows dkim=fail or dkim=permerror
+  AUTH_DMARC_FAIL            +45   Authentication-Results shows dmarc=fail or dmarc=permerror
+  REPLY_TO_DOMAIN_MISMATCH   +35   Reply-To domain differs from From domain
+  DISPLAY_BRAND_ON_FREEMAIL  +38   Display name mentions a brand (e.g. "PayPal") but From is gmail.com
+  URGENCY_LANGUAGE           +20   Subject or body contains a phrase like "urgent", "act now"
+  CREDENTIAL_BAIT            +22   Subject or body contains "verify your account", "reset password", etc.
+  ATTACHMENT_DANGEROUS_EXT   +50   Attachment has a dangerous extension (.exe, .ps1, .bat, .lnk, etc.)
+  ATTACHMENT_DOUBLE_EXTENSION+48   Attachment uses a double extension trick (e.g. invoice.pdf.exe)
+  ATTACHMENT_MACRO_OFFICE    +35   Attachment is a macro-enabled Office file (.docm, .xlsm, .pptm)
+  ATTACHMENT_MIME_MISMATCH   +28   File claims to be .pdf but MIME type is an executable type
+
+  URL-LEVEL RULES  (applied per anchor, per email)
+  NOT_HTTPS                  +12   URL uses http:// instead of https://
+  URL_USERINFO_TRICK         +45   URL has user:pass@ in authority — common phishing trick
+  RAW_IP_HOST                +50   Hostname is a raw IPv4 address (e.g. http://185.3.4.5/login)
+  PUNYCODE_OR_IDN            +25   Hostname contains xn-- (punycode), used in homograph attacks
+  DEEP_SUBDOMAIN             +18   Hostname has 5+ dot-separated labels
+  SUSPICIOUS_TLD             +22   TLD is in the known-abuse list (.tk, .ml, .zip, .click, etc.)
+  DOMAIN_TEXT_MISMATCH       +40   Link text mentions one domain but href points to a different one
+  URL_UNPARSEABLE            +12   URL could not be parsed even after normalisation
+
+  RISK THRESHOLDS
+  score >= 60  → "High risk"     (RISK_SCORE_HIGH in emailScoringConfig.ts)
+  score >= 30  → "Suspicious"    (RISK_SCORE_MEDIUM)
+  score < 30   → "Looks safe"
+
+
+## HOW TO WRITE COMMENTS IN THIS CODEBASE
+
+Follow these rules every time you add or edit a comment.
+
+
+### RULE 1 — Explain WHY, not WHAT
+
+The code already says what it does. Comments must say why it was written
+that way — the attack it catches, the constraint it works around, the
+subtle invariant a reader would miss.
+
+  BAD:
+    // Check if the host is an IP address
+    if (IPV4_HOST.test(host)) { ... }
+
+  GOOD:
+    // Phishing sites frequently use raw IPs to avoid domain reputation checks
+    // and to hide the real hosting provider from the victim.
+    if (IPV4_HOST.test(host)) { ... }
+
+
+### RULE 2 — File headers: one JSDoc block describing purpose and layer
+
+Every source file must start with a JSDoc block that answers:
+  - What does this file do?
+  - Which layer/step of the pipeline does it belong to?
+  - Any important constraints (e.g. "no Google runtime types allowed here")
+
+Example for src/core/scoring/scoreUrl.ts:
+
+  /**
+   * URL-level heuristics (scoring step, pure — no network calls, no Google APIs).
+   *
+   * scoreUrl(href, visibleText) is called once per anchor extracted from the email body.
+   * It unwraps known redirect wrappers first, then checks the resolved URL for 7
+   * structural red flags. See SCORING RULES REFERENCE in .cursorrules for the full list.
+   *
+   * All weights live in src/core/config/scoringConfig.ts — tune them there, not here.
+   */
+
+
+### RULE 3 — Function comments: one line for simple, JSDoc for complex
+
+Simple functions that do exactly what their name says need at most one line:
+  // Strips "www." prefix before comparing domains so "www.evil.com" === "evil.com".
+  function stripWww(h: string): string { ... }
+
+Functions with non-obvious logic, multiple edge cases, or security relevance
+need a JSDoc block with @param and a description of what can go wrong:
+
+  /**
+   * Extracts domain-like tokens from free text (link visible text) to detect
+   * when the anchor text mentions one domain but the href points to another.
+   *
+   * Uses a best-effort regex — not a full DNS parser. May miss IDNs and
+   * IP literals. Intentionally skips tokens shorter than 4 characters to
+   * avoid false positives on abbreviations.
+   *
+   * ⚠ Guard with a length cap before calling — the regex can backtrack on
+   * very long strings.
+   */
+  function domainsInText(text: string): string[]
+
+
+### RULE 4 — Config file: annotate every constant with its effect
+
+Each constant in emailScoringConfig.ts and scoringConfig.ts must have a
+comment explaining what score it produces and what threshold that relates to.
+
+Example:
+
+  export const RISK_SCORE_HIGH = 60;
+  // A single SPF+DKIM failure (45+45 = 90) already exceeds this threshold.
+  // Two mid-weight signals together (e.g. urgency + reply-to mismatch = 55)
+  // land just below it, which is intentional — they reach "Suspicious" alone.
+
+  AUTH_SPF_FAIL: 45,
+  // Alone this hits the SUSPICIOUS threshold (30). Combined with any
+  // other signal it pushes past HIGH (60). SPF failures are strong evidence
+  // because legitimate senders almost never misconfigure SPF.
+
+  REPLY_TO_DOMAIN_MISMATCH: 35,
+  // High false-positive rate: mailing lists, support systems (Zendesk,
+  // Intercom), and automated senders routinely set a different Reply-To.
+  // Weight is intentionally below HIGH so it only triggers alone at SUSPICIOUS.
+
+
+### RULE 5 — Regex: always explain the pattern
+
+Never leave a non-trivial regex unexplained. Add a comment on the line above
+describing what pattern it matches and why that pattern matters:
+
+  // Matches "spf=fail" and "spf=softfail". "softfail" (~all) is a warning-
+  // level SPF result that many forged emails produce.
+  if (/\bspf=(?:soft)?fail\b/.test(t)) { ... }
+
+  // Matches angle-bracket mailbox format: "Display Name" <user@host>
+  // The two capture groups handle quoted vs unquoted display names.
+  const ANGLE_RE = /^\s*(?:"([^"]*)"|([^<]*?))\s*<([^>]+)>\s*$/;
+
+
+### RULE 6 — Security guards: always explain the threat
+
+Any line that exists to prevent a security or reliability problem must name
+the threat in a comment:
+
+  // Guard against ReDoS: the domain regex below can backtrack on long
+  // strings with repeated word characters and no TLD match.
+  if (text.length > 4000) return [];
+
+  // Limit HTML to 500 KB before DOM parsing. Crafted multi-megabyte HTML
+  // bodies can exhaust Apps Script memory quota (50 MB hard limit).
+  const safe = html.length > MAX_HTML_BYTES ? html.slice(0, MAX_HTML_BYTES) : html;
+
+  // Decode at most 3 times. Some redirect wrappers triple-encode the target
+  // URL. Capping prevents unbounded loops on adversarial input.
+  for (let i = 0; i < 3; i++) { ... }
+
+
+### RULE 7 — Fallback / error paths: explain what failed and why we recover
+
+  // Gmail API call succeeded but returned no auth headers. This happens on
+  // consumer Gmail accounts where Authentication-Results is sometimes omitted
+  // from the FULL payload. The RFC 822 fallback below may still find them.
+  return { block: null, hint: `Gmail API (FULL): scanned ${n} header rows; not found` };
+
+  // Native URL() is not available in all Apps Script V8 runtimes.
+  // Fall back to the regex parser which handles the common http(s):// cases.
+  return tryNativeUrl(s) ?? tryRegexHttpUrl(s);
+
+
+### RULE 8 — Scoring pipeline: mark every step with its role
+
+In scoreEmail.ts and scoreEmailSignals.ts, add a comment above each scorer
+call identifying the attack category it addresses:
+
+  // ── Authentication failures (strongest email-level signals) ──────────────
+  ...scoreAuthenticationHeaderFailures(input.authenticationResultsRaw),
+
+  // ── Sender identity spoofing ──────────────────────────────────────────────
+  ...scoreReplyToDomainMismatch(input),
+  ...scoreDisplayBrandOnFreemail(input),
+
+  // ── Social engineering language ───────────────────────────────────────────
+  ...scoreUrgencyAndCredentialPhrases(input),
+
+  // ── Malicious attachments ─────────────────────────────────────────────────
+  ...scoreAttachments(input.attachments),
+
+
+### RULE 9 — Types: annotate non-obvious fields
+
+In types.ts, every interface field that is not obvious from its name needs
+an inline JSDoc comment:
+
+  authenticationResultsRaw: string | null;
+  // Raw text of Authentication-Results, ARC-Authentication-Results, and
+  // Received-SPF headers joined with newlines. Null when neither fetch
+  // method (Gmail API or RFC 822) could retrieve them. When null, all
+  // auth-based scoring rules are silently skipped.
+
+
+### RULE 10 — Suppress "what" comments
+
+Never write a comment that only restates the code in English:
+
+  BAD:  // Loop through anchors
+        for (const a of input.anchors) { ... }
+
+  BAD:  // Return empty array if raw is null
+        if (!raw?.trim()) return [];
+
+  BAD:  // Build the card
+        const card = CardService.newCardBuilder()...
+
+These add noise. Delete them if you find them.
+
+
+## COMMENT STYLE
+
+- Use `//` for single-line inline comments.
+- Use `/** ... */` for file headers and function JSDoc.
+- Use `// ── Section title ──` (em dash dividers) to separate logical blocks
+  inside a long function. See scoreEmail.ts for the intended pattern.
+- Keep lines under 100 characters.
+- Do not use emoji in comments unless one is already present in the file.
+- Do not write multi-line block comments with `*` on every line for simple
+  one-thought comments — a single `//` line is cleaner.
+
+
+## WHAT NOT TO COMMENT
+
+- Import statements (obvious)
+- Getter chains on well-named objects (message.getFrom(), etc.)
+- Type assertions that are self-evident
+- Closing braces or trivial else branches
+- TODO/FIXME items unless there is a concrete action with a reason
+
+The goal is that a developer who is new to email security but knows TypeScript
+can read any function and understand the attack it defends against, without
+needing to look anything up. Comments should teach the domain, not describe
+the syntax.
+
+
+## Google Workspace Add-on — Coding Rules
+
+---
+
+### ARCHITECTURE
+
+**1. One file touches Google APIs.**
+`Code.ts` is the **only** file that uses `CardService`, `GmailApp`, `CacheService`, `PropertiesService`, or `UrlFetchApp`. `src/core/` is pure TypeScript (enrichment orchestration in `core/enrichment/runExternalEnrichment.ts` with I/O injected from `Code.ts`). `mesUserPrefs.ts` reads/writes prefs only through a store bound from `Code.ts` at runtime.
+
+**2. Separate data shapes from logic.**
+`types.ts` holds interfaces only. No functions, no imports from scoring or extraction files. The chain is always: `GmailMessage → GmailMessageSnapshot → EmailInput → RiskResult`. Never skip a step or reach backwards.
+
+**3. Enrichment is optional and late.**
+`Code.ts` calls `runExternalEnrichment()` (in `core/`) before `computeRiskResultUnfiltered()`. Providers: DNS MX, Safe Browsing (one batch POST), VirusTotal URLs/IP, RDAP domain age — bounded by `ENRICHMENT_MAX_HTTP_CALLS` (5). Scoring never calls `UrlFetchApp` itself.
+
+---
+
+### PERFORMANCE
+
+**4. Bounded `UrlFetchApp` per open (enrichment budget).**
+At most **`ENRICHMENT_MAX_HTTP_CALLS` (5)** enrichment fetches per live score. Safe Browsing is **one batched POST** (collect up to `SAFE_BROWSING_MAX_URLS` https links first). VirusTotal / RDAP run in **budget-capped** loops — stop when spent or on first malicious hit. Gmail Advanced Service (`messages.get`) is separate from this budget.
+
+**5. Short-circuit before doing work.**
+Check cache before any API call. Check that a message ID and access token exist before any Gmail call. If a required input is missing or empty, return early with a safe default — don't run the pipeline on partial data.
+
+**6. Cap all loops.**
+Any loop over user-controlled data (anchors, attachments, header lines) must have an explicit ceiling. Use `MAX_ANCHORS_TO_SCORE`, `MAX_HTML_BYTES`, etc. defined in config — never an unbounded `for...of` on external content.
+
+---
+
+### STORAGE & PRIVACY
+
+**7. Never write sensitive content to `CacheService` or `PropertiesService`.**
+Allowed: message ID, timestamp, sender domain, risk score, reason codes, attachment count, normalised URLs.
+Forbidden: full body text or HTML, raw auth header blobs, full `fromRaw`/`replyToRaw` strings, OAuth tokens.
+
+**8. Redact before displaying or caching addresses.**
+Local-parts of email addresses are PII. Build display strings as `u***@domain.com` — expose only the first character and the domain. Never store or render the full `user@domain.com` form outside the scoring pipeline.
+
+**9. `PropertiesService` is permanent storage — treat it like a database.**
+UserProperties (`MES_PREFS_V1`): configuration only — signal toggles, blocklist, risk preset, and **scan history metadata** (messageId, fromKey, score, level, ts; max 15 rows). No full message body. Script properties: API key names only (values set in Apps Script UI).
+
+---
+
+### QUOTA & LIMITS
+
+**10. Know the hard limits and enforce them in code.**
+
+| Resource | Limit | Where enforced |
+|---|---|---|
+| Trigger execution | 30s | return early, never await in loops |
+| `CacheService` entry | 100 KB | check before `put()` |
+| `PropertiesService` total | 500 KB per user | cap blocklist length |
+| `UrlFetchApp` calls/day | 20,000 (consumer) | batch all URL checks |
+
+**11. Always check API response shape before reading fields.**
+`Gmail.Users.Messages.get()` can return a partial payload. Treat every field as potentially `undefined`. Use optional chaining (`?.`) and provide a fallback — never assume the Gmail API returned what you asked for.
+
+---
+
+### ERROR HANDLING
+
+**12. The trigger must always return a card.**
+`onGmailMessageOpen` wraps the entire pipeline in `try/catch`. Any thrown error produces `buildErrorCard()` — the user sees a message, not a blank sidebar. Never let an unhandled exception surface to Apps Script's default error handler.
+
+**13. Distinguish user errors from system errors.**
+A missing message ID is a usage error — return a "open an email first" card. An API timeout is a system error — return a "could not load" card with the message shortened to 500 characters. Different causes need different user-facing text.
+
+**14. Failed enrichment is not a failure.**
+If the DNS or Safe Browsing call throws or times out, set the enrichment field to `'unknown'` and continue scoring. The email still gets scored on local heuristics. Log the failure reason; do not re-throw.
+
+---
+
+### CONFIGURATION
+
+**15. All tunable values live in config files only.**
+Weights, thresholds, phrase lists, TLD lists, and domain lists are in `emailScoringConfig.ts` and `scoringConfig.ts`. Scoring functions import constants — they never hardcode numbers or strings. Changing a threshold means editing one file, not grepping the codebase.
+
+**16. API keys go in `PropertiesService.getScriptProperties()`, never in source.**
+The Safe Browsing key and any future keys are read at runtime with `getProperty('KEY_NAME')`. If the property is absent, the feature is skipped gracefully (`'skipped_no_key'`). The key must never appear in the TypeScript source or be committed to version control.
+
+---
+
+### TESTING
+
+**17. `src/core/` is the test boundary.**
+Unit tests live in `test/` and only import from `src/core/`. They run with Vitest in Node — no Google runtime needed. Any logic you want to test must live in `src/core/`. Logic that cannot be separated from Apps Script APIs lives in `Code.ts` and is tested manually.
+
+**18. Test the scoring rules, not the wiring.**
+Test files cover: `scoreUrl`, `scoreEmailSignals`, `unwrapRedirect`, `parseMailbox`, `extractAnchorsFromHtml`. They do not test `CardService` output or `GmailApp` calls. If a scoring rule changes weight or trigger condition, a test must fail.
+
+---
+
+### NAMING & READABILITY
+
+**19. Function names describe what they return, not what they do.**
+`scoreUrl()` not `checkUrl()`. `buildEmailInput()` not `processSnapshot()`. `extractAnchorsFromHtml()` not `parseHtml()`. The name should tell the reader what comes out, not that something is happening inside.
+
+**20. Score reasons carry the full context.**
+Every `ScoreReason` object has a `code` (machine-readable), a `message` (human-readable explanation of why this specific email triggered it), and a `weight`. The message must be specific enough that a non-technical user can understand why the email was flagged — not just which rule fired.
